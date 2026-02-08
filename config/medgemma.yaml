@@ -3,12 +3,12 @@
 
 services:
   # Mock LLM (no dependencies). Use when real VLM is not deployed.
-  - name: mock_llm
-    module: nairAI.mock.mock_llm_service
-    dependencies: []
-    args:
-      host: "0.0.0.0"
-      port: 8001
+  # - name: mock_llm
+  #   module: nairAI.mock.mock_llm_service
+  #   dependencies: []
+  #   args:
+  #     host: "0.0.0.0"
+  #     port: 8001
 
   # MedGemma VLM server (no dependencies on other nairAI services).
   - name: medgemma_vlm
@@ -30,10 +30,20 @@ services:
   # Analysis service: DICOMweb STOW-RS + NIfTI + LLM. Depends on LLM (mock or VLM).
   - name: analysis_service
     module: nairAI.services.analysis_service
-    dependencies: [mock_llm]
+    dependencies: [medgemma_vlm, sam_service]
     args:
       host: "0.0.0.0"
       port: 8000
-      llm_url: "http://127.0.0.1:8001"
+      # llm_url: "http://127.0.0.1:8001"
     # To use real VLM instead of mock, set dependencies: [medgemma_vlm] and:
-    #   llm_url: "http://127.0.0.1:8080"
+      llm_url: "http://127.0.0.1:8080"
+      sam_url: "http://127.0.0.1:8081"
+  
+  - name: slice_analysis_service
+    module: nairAI.services.slice_analysis_service
+    dependencies: [medgemma_vlm, sam_service]
+    args:
+      host: "0.0.0.0"
+      port: 8001
+      llm_url: "http://127.0.0.1:8080"
+      sam_url: "http://127.0.0.1:8081"

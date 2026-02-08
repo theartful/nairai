@@ -32,8 +32,8 @@ python nairAI/mock/mock_llm_service.py --port 8001
 **Usage:**
 
 ```bash
-python -m nairAI.mock.mock_slicer_client /path/to/dicom_series [--url URL] [--timeout SECS]
-python nairAI/mock/mock_slicer_client.py ./my_study --url http://127.0.0.1:8000/dicom-web/studies
+python -m nairAI.mock.mock_slicer_client /path/to/dicom_series [--url URL] [--timeout SECS] [--show-sam]
+python nairAI/mock/mock_slicer_client.py ./my_study --url http://127.0.0.1:8000/dicom-web/studies --show-sam
 ```
 
 **Options:**
@@ -41,5 +41,6 @@ python nairAI/mock/mock_slicer_client.py ./my_study --url http://127.0.0.1:8000/
 - `dicom_dir` — directory containing one DICOM series (all files are sent).
 - `--url` — STOW-RS endpoint (default: `http://127.0.0.1:8000/dicom-web/studies`).
 - `--timeout` — request timeout in seconds (default: 1200).
+- `--show-sam` — if the analysis response includes SAM segmentation overlays (`overlay_png_base64`), open a slider window to browse all overlayed images (center slice + window slices per finding).
 
-**Requirements:** `requests`. The analysis service (or compatible DICOMweb endpoint) must be running and accept `multipart/related` with DICOM payloads.
+**Requirements:** `requests`, `matplotlib`, `numpy`, `Pillow` (for `--show-sam`). The analysis service (or compatible DICOMweb endpoint) must be running and accept `multipart/related` with DICOM payloads.

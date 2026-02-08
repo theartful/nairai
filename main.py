@@ -7,12 +7,14 @@ Usage:
 
 Loads the config YAML, topologically sorts services by dependencies, starts each in order,
 polls GET {base_url}/health until healthy (or timeout), then reports when all are up.
-Subprocesses are left running; exit 0 means "system fully operational".
+Then waits for Ctrl+C (SIGINT) or SIGTERM; on cancel, terminates all child services and exits.
+Child stdout/stderr are forwarded to the parent (user).
 """
 
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
@@ -168,7 +170,6 @@ def main() -> int:
     if parent not in sys.path:
         sys.path.insert(0, parent)
 
-    processes: list[tuple[dict, object]] = []  # (service_config, Popen)
     try:
         import subprocess
     except ImportError:
@@ -177,18 +178,21 @@ def main() -> int:
         print("subprocess required", file=sys.stderr)
         return 1
 
+    processes: list[tuple[dict, object]] = []  # (service_config, Popen)
+
     for svc in ordered:
         name = svc["name"]
         module = svc.get("module")
         if not module:
             print(f"[{name}] missing 'module' in config", file=sys.stderr)
+            _terminate_all(processes)
             return 1
         cmd = [sys.executable, "-m", module] + _args_to_argv(svc.get("args") or {})
         proc = subprocess.Popen(
             cmd,
             cwd=root.parent,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
         )
         processes.append((svc, proc))
 
@@ -200,23 +204,40 @@ def main() -> int:
             _terminate_all(processes)
             return 1
         url = _health_url(host, int(port))
-        print(f"[{name}] started, waiting for {url} ...")
+        print(f"[{name}] started, waiting for {url} ...", flush=True)
         if not _wait_healthy(url, timeout_sec=args.health_timeout):
-            stderr = proc.stderr.read().decode() if proc.stderr else ""
-            print(f"[{name}] health check failed. stderr:\n{stderr}", file=sys.stderr)
+            print(f"[{name}] health check failed (timeout).", file=sys.stderr)
             _terminate_all(processes)
             return 1
-        print(f"[{name}] healthy")
+        print(f"[{name}] healthy", flush=True)
 
-    print("System fully operational.")
-    return 0
+    print("System fully operational. Press Ctrl+C to stop all services.", flush=True)
+
+    def _on_signal(signum: int, frame: object) -> None:
+        sig_name = "SIGTERM" if signum == signal.SIGTERM else "SIGINT"
+        print(f"\n[{sig_name}] Shutting down all services...", flush=True)
+        _terminate_all(processes)
+        sys.exit(130 if signum == signal.SIGINT else 143)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    while True:
+        time.sleep(3600)
 
 
 def _terminate_all(processes: list) -> None:
+    import subprocess as _subprocess
     for _svc, proc in processes:
         try:
             proc.terminate()
             proc.wait(timeout=5)
+        except _subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
         except Exception:
             try:
                 proc.kill()

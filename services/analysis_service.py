@@ -35,6 +35,8 @@ AXIS_TO_SAMPLE: int = 1
 REORIENT_TO: str = "LAS"
 REVERSE_INDICES: bool = False
 FLIP_LEFT_RIGHT: bool = False
+SAM_URL: str = "http://127.0.0.1:8002"
+SAM_DEBUG: bool = False  # print SAM response and show overlay on slice
 
 
 def apply_config(
@@ -53,10 +55,13 @@ def apply_config(
     reorient_to: str = "LAS",
     reverse_indices: bool = False,
     flip_left_right: bool = False,
+    sam_url: str = "http://127.0.0.1:8081",
+    sam_debug: bool = False,
 ) -> None:
     global ROTATE_K, DICOM_INPUT_DIR, NIFTI_CONVERT_DIR, NIFTI_OUTPUT_DIR
     global DISPLAY_SLICES, LLM_URL, LLM_API_KEY, LLM_MODEL
     global NUM_SLICES, TARGET_SIZE, AXIS_TO_SAMPLE, REORIENT_TO, REVERSE_INDICES, FLIP_LEFT_RIGHT
+    global SAM_URL, SAM_DEBUG
     ROTATE_K = rotate_k
     DICOM_INPUT_DIR = dicom_input_dir
     NIFTI_CONVERT_DIR = nifti_convert_dir
@@ -71,6 +76,8 @@ def apply_config(
     REORIENT_TO = reorient_to.upper()
     REVERSE_INDICES = reverse_indices
     FLIP_LEFT_RIGHT = flip_left_right
+    SAM_URL = (sam_url or "").rstrip("/")
+    SAM_DEBUG = sam_debug
 
 INSTRUCTION = """ 
 ### Role
@@ -159,6 +166,40 @@ def _display_slices(slices: List[np.ndarray]) -> None:
 
     slider.on_changed(update)
     plt.show()
+
+
+def _display_reorient_volume_slider(volume: np.ndarray, axis: int = 2) -> None:
+    """Display 3D volume in a slider window using the given axis as the slice index (after reorient, before swap/flip/rotate)."""
+    dim_size = volume.shape[axis]
+    if dim_size == 0:
+        return
+    indices: List[Any] = [slice(None)] * 3
+    indices[axis] = 0
+    slice_0 = np.asarray(volume[tuple(indices)], dtype=np.float32).squeeze()
+    slice_0_norm = _norm(slice_0)
+
+    fig, ax = plt.subplots()
+    plt.subplots_adjust(bottom=0.2)
+    ax.set_title("Reoriented volume (axis 2 = slice)")
+    image = ax.imshow(slice_0_norm, cmap="gray", vmin=0, vmax=255)
+    ax.axis("off")
+
+    slider_ax = fig.add_axes([0.2, 0.08, 0.6, 0.04])
+    slider = Slider(slider_ax, "Slice (axis 2)", 0, dim_size - 1, valinit=0, valstep=1)
+
+    def update(_: Any) -> None:
+        idx = int(slider.val)
+        indices[axis] = idx
+        slc = np.asarray(volume[tuple(indices)], dtype=np.float32).squeeze()
+        slc_norm = _norm(slc)
+        image.set_data(slc_norm)
+        image.set_clim(0, 255)
+        ax.set_title(f"Reoriented volume — slice {idx} (axis {axis})")
+        fig.canvas.draw_idle()
+
+    slider.on_changed(update)
+    plt.show()
+
 
 # -----------------------------------------------------------------------------
 # MULTIPART PARSING
@@ -326,6 +367,25 @@ def _get_sampled_slices(
 
     return processed_imgs, processed_arrays
 
+
+def _get_volume_slice_as_pil(
+    volume: np.ndarray,
+    slice_index: int,
+    axis: int,
+    target_size: Tuple[int, int],
+) -> Image.Image:
+    """Extract one slice from the full volume and apply same preprocessing as _get_sampled_slices (norm, resize, rotate -90, optional flip)."""
+    dim_size = volume.shape[axis]
+    if slice_index < 0 or slice_index >= dim_size:
+        raise ValueError(f"slice_index {slice_index} out of range [0, {dim_size})")
+    indices: List[Any] = [slice(None)] * 3
+    indices[axis] = slice_index
+    slice_2d = np.asarray(volume[tuple(indices)], dtype=np.float32).squeeze()
+    norm_slice = _norm(slice_2d)
+    img = Image.fromarray(norm_slice).resize(target_size, resample=Image.BILINEAR)
+    return img
+
+
 # -----------------------------------------------------------------------------
 # LLM
 # -----------------------------------------------------------------------------
@@ -384,6 +444,34 @@ def _call_llm(messages: List[dict]) -> str:
         temperature=0.0
     )
     return response.output[0].content[0].text
+
+
+def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict]:
+    """POST slice image to SAM service /segment; returns JSON response or None on failure."""
+    if not SAM_URL:
+        return None
+    url = f"{SAM_URL}/segment"
+    buf = io.BytesIO()
+    slice_image.save(buf, format="PNG")
+    buf.seek(0)
+    try:
+        r = requests.post(
+            url,
+            files={"image": ("slice.png", buf.getvalue(), "image/png")},
+            data={
+                "prompt": prompt,
+                "return_overlay": "true",
+                "threshold": "0.5",
+                "mask_threshold": "0.5",
+            },
+            timeout=60,
+        )
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        print(f"[SAM] request failed: {e}", flush=True)
+        return None
+
 
 def parse_llm_text_to_json(text):
     # Try to extract findings array from a JSON code block (```json ... ```)
@@ -471,6 +559,11 @@ async def stow_rs(request: Request) -> JSONResponse:
 
     # Load volume
     nifti_img2, volume = _reorient_volume(nifti_img, REORIENT_TO)
+    if DISPLAY_SLICES:
+        _display_reorient_volume_slider(volume, axis=2)
+    # Keep reoriented-only volume for SAM (before swap/flip/rotate); index mapping below
+    reorient_volume = np.asarray(volume).copy()
+
     # --- Re-orient layout to match Code #1 (bitwise)
     volume = np.swapaxes(volume, 1, 2)
     volume = volume[:, ::-1, ::-1]
@@ -488,8 +581,20 @@ async def stow_rs(request: Request) -> JSONResponse:
         volume=volume2,
         axis=AXIS_TO_SAMPLE,
         num_slices=NUM_SLICES,
-        target_size=(TARGET_SIZE, TARGET_SIZE)
-)
+        target_size=(TARGET_SIZE, TARGET_SIZE),
+    )
+
+    # SAM : Map display slice index (1..NUM_SLICES) -> volume slice index (0-based) in volume2
+    dim_size = volume2.shape[AXIS_TO_SAMPLE]
+    sample_indices = _sample_indices_floor(dim_size, NUM_SLICES)
+    REORIENT_SLICE_AXIS = 2
+    reorient_slice_dim = reorient_volume.shape[REORIENT_SLICE_AXIS]
+    if REVERSE_INDICES:
+        sample_indices = sample_indices[::-1]
+    # Reoriented-volume index for SAM: volume2 is (swapaxes + flip + rotate) of reorient_volume.
+    # We sample along axis AXIS_TO_SAMPLE (1) of volume2, which is the dimension that was axis 2
+    # of reorient_volume (after swapaxes(1,2), original axis 2 became axis 1). So the same slice
+    # in reorient_volume is at axis 2, index = volume_slice_index (no reverse formula needed).
 
     encoded_slices = []
     for img in normalized_imgs:
@@ -497,14 +602,6 @@ async def stow_rs(request: Request) -> JSONResponse:
 
     if DISPLAY_SLICES:
         _display_slices(normalized_slices)
-        output_dir = "temp_test"
-        os.makedirs(output_dir, exist_ok=True)
-        for idx, arr in enumerate(normalized_slices):
-            arr_min = arr.min()
-            arr_max = arr.max()
-            scaled = ((arr - arr_min) / (arr_max - arr_min) * 255).astype("uint8") if arr_max > arr_min else np.zeros_like(arr, dtype="uint8")
-            img = Image.fromarray(scaled)
-            img.save(os.path.join(output_dir, f"slice_{idx:03d}.jpeg"), "JPEG")
 
     messages = _build_llm_messages(encoded_slices)
     llm_text = _call_llm(messages)
@@ -519,8 +616,71 @@ async def stow_rs(request: Request) -> JSONResponse:
                 identification_json = json.loads(match.group(1))
             else:
                 raise ValueError("No JSON block found in LLM identification_text")
-            finding.setdefault("localization", {})["primary_slice_index"] = identification_json["primary_slice_index"]
+            primary_slice_index = identification_json["primary_slice_index"]
+            finding.setdefault("localization", {})["primary_slice_index"] = primary_slice_index
             finding["confidence_score"] = identification_json["confidence_score"]
+
+            # Map slice number (1-based) to volume/DICOM index (0-based)
+            zero_based = primary_slice_index - 1
+            volume_slice_index: Optional[int] = None
+            if 0 <= zero_based < len(sample_indices):
+                volume_slice_index = int(sample_indices[zero_based])
+                finding["localization"]["axial_slice_index"] = reorient_slice_dim - (volume_slice_index + 1)
+
+            # SAM segmentation: center slice + window of 3 before and 3 after from full volume
+            SAM_WINDOW_BEFORE = 3
+            SAM_WINDOW_AFTER = 3
+            finding["sam_segmentation"] = None
+            finding["sam_segmentation_window"] = []
+
+            if volume_slice_index is not None and SAM_URL:
+                window_start = max(0, volume_slice_index - SAM_WINDOW_BEFORE)
+                window_end = min(reorient_slice_dim, volume_slice_index + SAM_WINDOW_AFTER + 1)
+                window_indices = list(range(window_start, window_end))
+
+                if DISPLAY_SLICES:
+                    window_slices = [np.array(_get_volume_slice_as_pil(
+                                        reorient_volume,
+                                        reorient_slice_dim - (idx + 1),
+                                        REORIENT_SLICE_AXIS,
+                                        (TARGET_SIZE, TARGET_SIZE),
+                                    ), dtype=np.uint8) for idx in window_indices]
+                    _display_slices(window_slices)
+
+                for idx in window_indices:
+                    try:
+                        slice_img = _get_volume_slice_as_pil(
+                            reorient_volume,
+                            reorient_slice_dim - (idx + 1),
+                            REORIENT_SLICE_AXIS,
+                            (TARGET_SIZE, TARGET_SIZE),
+                        )
+                    except ValueError:
+                        continue
+                    sam_resp = _call_sam(slice_img, prompt="lesion")
+                    offset_from_center = idx - volume_slice_index
+                    finding["sam_segmentation_window"].append({
+                        "axial_slice_index": reorient_slice_dim - (idx + 1),
+                        "offset_from_center": offset_from_center,
+                        "sam_segmentation": sam_resp,
+                    })
+                    if idx == volume_slice_index:
+                        finding["sam_segmentation"] = sam_resp
+
+                # Debug: print and show overlay for center slice only
+                if SAM_DEBUG and finding["sam_segmentation"]:
+                    sam_resp = finding["sam_segmentation"]
+                    print("[SAM] response (center slice):", json.dumps(
+                        {k: v for k, v in sam_resp.items() if k != "overlay_png_base64"}, indent=2
+                    ), flush=True)
+                    if sam_resp.get("overlay_png_base64"):
+                        overlay_bytes = base64.b64decode(sam_resp["overlay_png_base64"])
+                        overlay_img = Image.open(io.BytesIO(overlay_bytes)).convert("RGB")
+                        plt.figure()
+                        plt.imshow(overlay_img)
+                        plt.title(f"Slice {primary_slice_index} (volume_slice_index={volume_slice_index}) – lesion overlay")
+                        plt.axis("off")
+                        plt.show()
 
     return JSONResponse(
         {
@@ -551,6 +711,8 @@ def _parse_args() -> Any:
     p.add_argument("--reorient-to", type=str, default="LAS", choices=["LAS", "RAS", "NONE"], help="Reorient volume")
     p.add_argument("--reverse-indices", action="store_true", help="Reverse slice indices")
     p.add_argument("--flip-left-right", action="store_true", help="Flip slices left-right")
+    p.add_argument("--sam-url", type=str, default="http://127.0.0.1:8081", help="SAM segmentation service URL")
+    p.add_argument("--sam-debug", action="store_true", help="Print SAM response and show overlay on slice (debug)")
     return p.parse_args()
 
 
@@ -571,5 +733,7 @@ if __name__ == "__main__":
         reorient_to=args.reorient_to,
         reverse_indices=args.reverse_indices,
         flip_left_right=args.flip_left_right,
+        sam_url=args.sam_url,
+        sam_debug=args.sam_debug,
     )
     uvicorn.run(APP, host=args.host, port=args.port)
