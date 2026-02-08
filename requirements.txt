@@ -1,0 +1,7 @@
+# Launcher (main.py)
+pyyaml>=6.0
+requests>=2.28.0
+
+# For running services and mocks (main.py starts them via python -m):
+# fastapi, uvicorn; analysis_service also needs: openai, numpy, nibabel, dicom2nifti, pillow
+# medgemma_vlm has heavy deps (mlx, mlx_vlm, etc.) — see project env.

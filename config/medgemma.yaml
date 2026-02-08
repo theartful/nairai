@@ -1,0 +1,39 @@
+# Deployment config for nairAI: which services to run, their order (dependencies), and CLI args.
+# main.py loads this file, starts services in dependency order, and verifies /health until all are up.
+
+services:
+  # Mock LLM (no dependencies). Use when real VLM is not deployed.
+  - name: mock_llm
+    module: nairAI.mock.mock_llm_service
+    dependencies: []
+    args:
+      host: "0.0.0.0"
+      port: 8001
+
+  # MedGemma VLM server (no dependencies on other nairAI services).
+  - name: medgemma_vlm
+    module: nairAI.services.medgemma_vlm
+    dependencies: []
+    args:
+      host: "0.0.0.0"
+      port: 8080
+
+  # SAM3 segmentation service (no dependencies on other nairAI services).
+  - name: sam_service
+    module: nairAI.services.sam_service
+    dependencies: []
+    args:
+      host: "0.0.0.0"
+      port: 8081
+      model_name: "facebook/sam3"
+
+  # Analysis service: DICOMweb STOW-RS + NIfTI + LLM. Depends on LLM (mock or VLM).
+  - name: analysis_service
+    module: nairAI.services.analysis_service
+    dependencies: [mock_llm]
+    args:
+      host: "0.0.0.0"
+      port: 8000
+      llm_url: "http://127.0.0.1:8001"
+    # To use real VLM instead of mock, set dependencies: [medgemma_vlm] and:
+    #   llm_url: "http://127.0.0.1:8080"
