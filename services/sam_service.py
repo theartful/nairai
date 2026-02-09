@@ -1,5 +1,6 @@
 import base64
 import io
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -52,6 +53,120 @@ def pick_device() -> torch.device:
 DEVICE: Optional[torch.device] = None
 USE_AMP: bool = False
 DTYPE: torch.dtype = torch.float32
+
+
+# -----------------------------
+# IOU suppression: merge overlapping detections (box union, mask OR, score max)
+# -----------------------------
+def _iou_box(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    """Intersection-over-union of two boxes [x1, y1, x2, y2]. Returns 0 if no overlap."""
+    ix1 = max(float(box_a[0]), float(box_b[0]))
+    iy1 = max(float(box_a[1]), float(box_b[1]))
+    ix2 = min(float(box_a[2]), float(box_b[2]))
+    iy2 = min(float(box_a[3]), float(box_b[3]))
+    inter_w = max(0.0, ix2 - ix1)
+    inter_h = max(0.0, iy2 - iy1)
+    inter_area = inter_w * inter_h
+    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+    union_area = area_a + area_b - inter_area
+    return (inter_area / union_area) if union_area > 0 else 0.0
+
+
+def _should_merge_boxes(box_a: np.ndarray, box_b: np.ndarray, iou_threshold: float) -> bool:
+    """
+    True if the two boxes should be merged: IOU > threshold, or one box is fully
+    contained in the other. (Containment gives IOU = small_area/large_area, which
+    can be below threshold for a small box inside a large one.)
+    """
+    ix1 = max(float(box_a[0]), float(box_b[0]))
+    iy1 = max(float(box_a[1]), float(box_b[1]))
+    ix2 = min(float(box_a[2]), float(box_b[2]))
+    iy2 = min(float(box_a[3]), float(box_b[3]))
+    inter_w = max(0.0, ix2 - ix1)
+    inter_h = max(0.0, iy2 - iy1)
+    inter_area = inter_w * inter_h
+    area_a = (box_a[2] - box_a[0]) * (box_a[3] - box_a[1])
+    area_b = (box_b[2] - box_b[0]) * (box_b[3] - box_b[1])
+    if inter_area <= 0:
+        return False
+    # IOU above threshold → merge
+    union_area = area_a + area_b - inter_area
+    if union_area > 0 and (inter_area / union_area) > iou_threshold:
+        return True
+    # One fully contained in the other: intersection equals area of smaller box
+    min_area = min(area_a, area_b)
+    if min_area <= 0:
+        return False
+    return inter_area >= (1.0 - 1e-6) * min_area
+
+
+def _suppress_and_merge_iou(
+    boxes_np: np.ndarray,
+    scores_np: np.ndarray,
+    masks_bin: np.ndarray,
+    iou_threshold: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Cluster detections by IOU > threshold, then merge each cluster:
+    - box = union (min x1,y1, max x2,y2)
+    - score = max(scores)
+    - mask = logical OR of masks
+    """
+    n = len(boxes_np)
+    if n == 0:
+        return boxes_np, scores_np, masks_bin
+
+    # Union-find to cluster overlapping boxes
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        if parent[x] != x:
+            parent[x] = find(parent[x])
+        return parent[x]
+
+    def union(x: int, y: int) -> None:
+        px, py = find(x), find(y)
+        if px != py:
+            parent[px] = py
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _should_merge_boxes(boxes_np[i], boxes_np[j], iou_threshold):
+                union(i, j)
+
+    # Group indices by root
+    groups: Dict[int, List[int]] = defaultdict(list)
+    for i in range(n):
+        groups[find(i)].append(i)
+
+    out_boxes: List[np.ndarray] = []
+    out_scores: List[float] = []
+    out_masks: List[np.ndarray] = []
+
+    for _root, indices in groups.items():
+        sub_boxes = boxes_np[indices]
+        sub_scores = scores_np[indices]
+        sub_masks = masks_bin[indices]  # (K, H, W)
+
+        merged_box = np.array([
+            float(np.min(sub_boxes[:, 0])),
+            float(np.min(sub_boxes[:, 1])),
+            float(np.max(sub_boxes[:, 2])),
+            float(np.max(sub_boxes[:, 3])),
+        ], dtype=np.float32)
+        merged_score = float(np.max(sub_scores))
+        merged_mask = (np.max(sub_masks, axis=0) > 0).astype(np.uint8)
+
+        out_boxes.append(merged_box)
+        out_scores.append(merged_score)
+        out_masks.append(merged_mask)
+
+    return (
+        np.stack(out_boxes, axis=0),
+        np.array(out_scores, dtype=np.float32),
+        np.stack(out_masks, axis=0),
+    )
 
 
 # -----------------------------
@@ -217,6 +332,8 @@ async def segment(
     threshold: float = Form(0.5),
     mask_threshold: float = Form(0.5),
     return_overlay: bool = Form(False),
+    iou_suppress: bool = Form(False),
+    iou_threshold: float = Form(0.5),
 ) -> SegmentResponse:
     if processor is None or model is None or DEVICE is None:
         raise HTTPException(status_code=503, detail="Model not loaded yet")
@@ -276,6 +393,11 @@ async def segment(
 
     boxes_np = boxes_t.detach().cpu().numpy() if boxes_t is not None else np.zeros((len(masks_bin), 4), dtype=np.float32)
     scores_np = scores_t.detach().cpu().numpy() if scores_t is not None else np.zeros((len(masks_bin),), dtype=np.float32)
+
+    if iou_suppress and len(masks_bin) > 0:
+        boxes_np, scores_np, masks_bin = _suppress_and_merge_iou(
+            boxes_np, scores_np, masks_bin, float(iou_threshold)
+        )
 
     # RLE encode masks
     masks_rle = [rle_encode(m) for m in masks_bin]

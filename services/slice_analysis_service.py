@@ -3,6 +3,7 @@ import re
 import io
 import json
 import base64
+import time
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
 
@@ -525,17 +526,26 @@ def _call_llm(messages: List[dict]) -> str:
         base_url=LLM_URL,
         api_key=LLM_API_KEY,
     )
+    t0 = time.perf_counter()
     response = client.responses.create(
         model=LLM_MODEL,
         input=messages,
         temperature=0.0,
         max_output_tokens=4096,
     )
+    elapsed = time.perf_counter() - t0
+    print(f"[LLM] {elapsed:.2f}s", flush=True)
     return response.output[0].content[0].text
 
 
-def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict]:
-    """POST slice image to SAM service /segment; returns JSON response or None on failure."""
+def _call_sam(
+    slice_image: Image.Image,
+    prompt: str = "lesion",
+    iou_suppress: bool = True,
+    iou_threshold: float = 0.5,
+) -> Optional[dict]:
+    """POST slice image to SAM service /segment; returns JSON response or None on failure.
+    When iou_suppress is True, SAM merges overlapping detections (box union, mask OR, max score)."""
     if not SAM_URL:
         return None
     url = f"{SAM_URL}/segment"
@@ -543,6 +553,7 @@ def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict
     slice_image.save(buf, format="PNG")
     buf.seek(0)
     try:
+        t0 = time.perf_counter()
         r = requests.post(
             url,
             files={"image": ("slice.png", buf.getvalue(), "image/png")},
@@ -551,10 +562,14 @@ def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict
                 "return_overlay": "true",
                 "threshold": "0.5",
                 "mask_threshold": "0.5",
+                "iou_suppress": "true" if iou_suppress else "false",
+                "iou_threshold": str(iou_threshold),
             },
             timeout=60,
         )
         r.raise_for_status()
+        elapsed = time.perf_counter() - t0
+        print(f"[SAM] {elapsed:.2f}s", flush=True)
         return r.json()
     except Exception as e:
         print(f"[SAM] request failed: {e}", flush=True)
@@ -908,39 +923,37 @@ async def stow_rs(
     # -----------------------------------------------------------------
     # SAM segmentation on the slices that were sent to the LLM (per view)
     # -----------------------------------------------------------------
-    def run_sam_for_view(view_window: List[Tuple[int, Image.Image, np.ndarray]]) -> List[Dict[str, Any]]:
-        return [
-            {"slice_index": si, "sam_segmentation": _call_sam(img, prompt="lesion")}
-            for si, img, _ in view_window
-        ]
-
-    axial_sam = run_sam_for_view(axial_window) if SAM_URL else []
-    sagittal_sam = run_sam_for_view(sagittal_window) if SAM_URL else []
-    coronal_sam = run_sam_for_view(coronal_window) if SAM_URL else []
-
-    merged["per_view"]["axial"]["sam_slice_results"] = axial_sam
-    merged["per_view"]["sagittal"]["sam_slice_results"] = sagittal_sam
-    merged["per_view"]["coronal"]["sam_slice_results"] = coronal_sam
-
-    # Attach to each finding the SAM results for slices where this finding is visible
-    for view_name, view_sam in (
-        ("axial", axial_sam),
-        ("sagittal", sagittal_sam),
-        ("coronal", coronal_sam),
-    ):
-        for finding in merged["per_view"][view_name].get("findings", []):
-            indices_visible = finding.get("slice_indices_visible", [])
-            finding["sam_segmentations"] = [
-                r for r in view_sam
-                if r["slice_index"] in indices_visible and r.get("sam_segmentation") is not None
+    if merged.get("all_findings"):
+        def run_sam_for_view(view_window: List[Tuple[int, Image.Image, np.ndarray]]) -> List[Dict[str, Any]]:
+            return [
+                {"slice_index": si, "sam_segmentation": _call_sam(img, prompt="lesion")}
+                for si, img, _ in view_window
             ]
 
-    if SAM_DEBUG and (axial_sam or sagittal_sam or coronal_sam):
-        for view_name, view_sam in (("axial", axial_sam), ("sagittal", sagittal_sam), ("coronal", coronal_sam)):
-            for r in view_sam:
-                if r.get("sam_segmentation"):
-                    s = r["sam_segmentation"]
-                    print(f"[SAM] {view_name} slice {r['slice_index']}: num_objects={s.get('num_objects', '?')}", flush=True)
+        axial_sam = run_sam_for_view(axial_window) if SAM_URL else []
+        sagittal_sam = run_sam_for_view(sagittal_window) if SAM_URL else []
+        coronal_sam = run_sam_for_view(coronal_window) if SAM_URL else []
+
+        # Attach to each finding the SAM results for slices where this finding is visible
+        for view_name, view_sam in (
+            ("axial", axial_sam),
+            ("sagittal", sagittal_sam),
+            ("coronal", coronal_sam),
+        ):
+            for finding in merged["per_view"][view_name].get("findings", []):
+                merged["per_view"][view_name]["sam_slice_results"] = view_sam
+                indices_visible = finding.get("slice_indices_visible", [])
+                finding["sam_segmentations"] = [
+                    r for r in view_sam
+                    if r["slice_index"] in indices_visible and r.get("sam_segmentation") is not None
+                ]
+
+        if SAM_DEBUG and (axial_sam or sagittal_sam or coronal_sam):
+            for view_name, view_sam in (("axial", axial_sam), ("sagittal", sagittal_sam), ("coronal", coronal_sam)):
+                for r in view_sam:
+                    if r.get("sam_segmentation"):
+                        s = r["sam_segmentation"]
+                        print(f"[SAM] {view_name} slice {r['slice_index']}: num_objects={s.get('num_objects', '?')}", flush=True)
 
     return JSONResponse(
         {

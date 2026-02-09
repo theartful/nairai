@@ -613,7 +613,6 @@ async def responses_endpoint(request: Request):
         formatted_prompt = apply_chat_template(
             processor, config, chat_messages, num_images=len(images)
         )
-        print("Formatted prompt : ", formatted_prompt)
         print("Len Images attached : ", len(images))
 
         generated_at = datetime.now().timestamp()

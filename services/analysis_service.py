@@ -3,6 +3,7 @@ import re
 import io
 import json
 import base64
+import time
 from pathlib import Path
 from typing import List, Tuple, Optional, Any
 
@@ -438,16 +439,25 @@ def _call_llm(messages: List[dict]) -> str:
         base_url=LLM_URL,
         api_key=LLM_API_KEY,  # Use a dummy key if server does not require auth
     )
+    t0 = time.perf_counter()
     response = client.responses.create(
         model=LLM_MODEL,
         input=messages,
         temperature=0.0
     )
+    elapsed = time.perf_counter() - t0
+    print(f"[LLM] {elapsed:.2f}s", flush=True)
     return response.output[0].content[0].text
 
 
-def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict]:
-    """POST slice image to SAM service /segment; returns JSON response or None on failure."""
+def _call_sam(
+    slice_image: Image.Image,
+    prompt: str = "lesion",
+    iou_suppress: bool = True,
+    iou_threshold: float = 0.5,
+) -> Optional[dict]:
+    """POST slice image to SAM service /segment; returns JSON response or None on failure.
+    When iou_suppress is True, SAM merges overlapping detections (box union, mask OR, max score)."""
     if not SAM_URL:
         return None
     url = f"{SAM_URL}/segment"
@@ -455,6 +465,7 @@ def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict
     slice_image.save(buf, format="PNG")
     buf.seek(0)
     try:
+        t0 = time.perf_counter()
         r = requests.post(
             url,
             files={"image": ("slice.png", buf.getvalue(), "image/png")},
@@ -463,10 +474,14 @@ def _call_sam(slice_image: Image.Image, prompt: str = "lesion") -> Optional[dict
                 "return_overlay": "true",
                 "threshold": "0.5",
                 "mask_threshold": "0.5",
+                "iou_suppress": "true" if iou_suppress else "false",
+                "iou_threshold": str(iou_threshold),
             },
             timeout=60,
         )
         r.raise_for_status()
+        elapsed = time.perf_counter() - t0
+        print(f"[SAM] {elapsed:.2f}s", flush=True)
         return r.json()
     except Exception as e:
         print(f"[SAM] request failed: {e}", flush=True)
@@ -627,60 +642,77 @@ async def stow_rs(request: Request) -> JSONResponse:
                 volume_slice_index = int(sample_indices[zero_based])
                 finding["localization"]["axial_slice_index"] = reorient_slice_dim - (volume_slice_index + 1)
 
-            # SAM segmentation: center slice + window of 3 before and 3 after from full volume
-            SAM_WINDOW_BEFORE = 3
-            SAM_WINDOW_AFTER = 3
+            # SAM segmentation: center slice + window of before and after from full volume
             finding["sam_segmentation"] = None
             finding["sam_segmentation_window"] = []
 
             if volume_slice_index is not None and SAM_URL:
-                window_start = max(0, volume_slice_index - SAM_WINDOW_BEFORE)
-                window_end = min(reorient_slice_dim, volume_slice_index + SAM_WINDOW_AFTER + 1)
-                window_indices = list(range(window_start, window_end))
+                def get_slice_img(idx):
+                    return _get_volume_slice_as_pil(
+                        reorient_volume,
+                        reorient_slice_dim - (idx + 1),
+                        REORIENT_SLICE_AXIS,
+                        (TARGET_SIZE, TARGET_SIZE),
+                    )
 
-                if DISPLAY_SLICES:
-                    window_slices = [np.array(_get_volume_slice_as_pil(
-                                        reorient_volume,
-                                        reorient_slice_dim - (idx + 1),
-                                        REORIENT_SLICE_AXIS,
-                                        (TARGET_SIZE, TARGET_SIZE),
-                                    ), dtype=np.uint8) for idx in window_indices]
-                    _display_slices(window_slices)
+                center_idx = volume_slice_index
+                visited_indices = set()
+                slice_results = []
 
-                for idx in window_indices:
-                    try:
-                        slice_img = _get_volume_slice_as_pil(
-                            reorient_volume,
-                            reorient_slice_dim - (idx + 1),
-                            REORIENT_SLICE_AXIS,
-                            (TARGET_SIZE, TARGET_SIZE),
-                        )
-                    except ValueError:
-                        continue
+                # Center slice
+                try:
+                    slice_img = get_slice_img(center_idx)
+                except ValueError:
+                    slice_img = None
+                if slice_img is not None:
                     sam_resp = _call_sam(slice_img, prompt="lesion")
-                    offset_from_center = idx - volume_slice_index
-                    finding["sam_segmentation_window"].append({
-                        "axial_slice_index": reorient_slice_dim - (idx + 1),
-                        "offset_from_center": offset_from_center,
+                    slice_results.append((center_idx, 0, sam_resp))
+                    visited_indices.add(center_idx)
+
+                # Forward until no objects
+                forward_idx = center_idx + 1
+                while forward_idx < reorient_slice_dim:
+                    try:
+                        slice_img = get_slice_img(forward_idx)
+                    except ValueError:
+                        break
+                    sam_resp = _call_sam(slice_img, prompt="lesion")
+                    n_obj = sam_resp.get("num_objects") if sam_resp else 0
+                    if not sam_resp or n_obj == 0:
+                        break
+                    slice_results.append((forward_idx, forward_idx - center_idx, sam_resp))
+                    visited_indices.add(forward_idx)
+                    forward_idx += 1
+
+                # Backward until no objects
+                backward_idx = center_idx - 1
+                while backward_idx >= 0:
+                    try:
+                        slice_img = get_slice_img(backward_idx)
+                    except ValueError:
+                        break
+                    sam_resp = _call_sam(slice_img, prompt="lesion")
+                    n_obj = sam_resp.get("num_objects") if sam_resp else 0
+                    if not sam_resp or n_obj == 0:
+                        break
+                    slice_results.append((backward_idx, backward_idx - center_idx, sam_resp))
+                    visited_indices.add(backward_idx)
+                    backward_idx -= 1
+
+                # Sort slice_results by offset from center
+                slice_results.sort(key=lambda x: x[1])
+
+                kept_list = []
+                for (slc_idx, offset, sam_resp) in slice_results:
+                    kept_list.append({
+                        "axial_slice_index": reorient_slice_dim - (slc_idx + 1),
+                        "offset_from_center": offset,
                         "sam_segmentation": sam_resp,
                     })
-                    if idx == volume_slice_index:
+                    if offset == 0 and finding["sam_segmentation"] is None:
                         finding["sam_segmentation"] = sam_resp
 
-                # Debug: print and show overlay for center slice only
-                if SAM_DEBUG and finding["sam_segmentation"]:
-                    sam_resp = finding["sam_segmentation"]
-                    print("[SAM] response (center slice):", json.dumps(
-                        {k: v for k, v in sam_resp.items() if k != "overlay_png_base64"}, indent=2
-                    ), flush=True)
-                    if sam_resp.get("overlay_png_base64"):
-                        overlay_bytes = base64.b64decode(sam_resp["overlay_png_base64"])
-                        overlay_img = Image.open(io.BytesIO(overlay_bytes)).convert("RGB")
-                        plt.figure()
-                        plt.imshow(overlay_img)
-                        plt.title(f"Slice {primary_slice_index} (volume_slice_index={volume_slice_index}) – lesion overlay")
-                        plt.axis("off")
-                        plt.show()
+                finding["sam_segmentation_window"] = kept_list
 
     return JSONResponse(
         {

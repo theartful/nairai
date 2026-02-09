@@ -18,6 +18,8 @@ import argparse
 import base64
 import io
 import uuid
+import time
+
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +176,10 @@ def main() -> None:
         "Content-Type": f'multipart/related; type="application/dicom"; boundary="{boundary}"',
         "Accept": "application/json",
     }
+    start_time = time.time()
     response = requests.post(args.url, data=body, headers=headers, timeout=args.timeout)
+    elapsed = time.time() - start_time
+    print(f"Request completed in {elapsed:.2f} seconds")
     response.raise_for_status()
     data = response.json()
     print(_data_for_print(data))

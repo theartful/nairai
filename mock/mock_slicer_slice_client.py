@@ -17,6 +17,8 @@ import base64
 import copy
 import io
 import uuid
+import time
+
 from pathlib import Path
 from typing import Any
 
@@ -251,6 +253,7 @@ def main() -> None:
         "coronal_slice": args.coronal_slice,
     }
 
+    start_time = time.time()
     response = requests.post(
         args.url,
         data=body,
@@ -258,6 +261,8 @@ def main() -> None:
         params=params,
         timeout=args.timeout,
     )
+    elapsed = time.time() - start_time
+    print(f"Request completed in {elapsed:.2f} seconds")
     response.raise_for_status()
     data = response.json()
     print(_data_for_print(data))
