@@ -8,6 +8,14 @@ import uuid
 from datetime import datetime
 from typing import Any, List, Literal, Optional, Tuple, Union
 
+import hashlib
+import copy
+from collections import deque
+from dataclasses import dataclass
+
+from mlx_vlm.utils import prepare_inputs
+from mlx_vlm.models import cache as vlm_cache
+
 import mlx.core as mx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -29,11 +37,149 @@ from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.utils import load
 from mlx_vlm.version import __version__
 
+import copy
+import mlx.core as mx
+from mlx_vlm.utils import prepare_inputs
+import mlx_vlm.models.cache as vlm_cache
+
 app = FastAPI(
     title="Custom MLX-VLM Inference API",
     description="API for using Vision Language Models (VLMs) and Omni Models (Vision, Audio and Video support) with MLX.",
     version=__version__,
 )
+
+def _dprint(*args):
+    print("[PROMPT_CACHE]", *args)
+
+class LRUPromptCache:
+    @dataclass
+    class CacheEntry:
+        prompt_cache: list
+        count: int
+
+    @dataclass
+    class SearchResult:
+        model: Any
+        exact: list | None
+        shorter: list | None
+        longer: list | None
+        common_prefix: int
+
+    def __init__(self, max_size: int = 32):
+        self.max_size = max_size
+        self._cache = {}
+        self._lru = deque()
+
+    def _search(self, namespace, tokens):
+        if namespace not in self._cache:
+            return self.SearchResult(namespace, None, None, None, 0)
+
+        current = self._cache[namespace]
+        last_cache_index = -1
+        index = 0
+
+        while index < len(tokens) and tokens[index] in current:
+            current = current[tokens[index]]
+            if "cache" in current:
+                last_cache_index = index
+            index += 1
+
+        # Exact match
+        if last_cache_index == len(tokens) - 1:
+            return self.SearchResult(namespace, tokens, None, None, 0)
+
+        # Shorter prefix match (last cached token position)
+        shorter = tokens[: last_cache_index + 1] if last_cache_index >= 0 else None
+
+        # We explicitly do not support "longer" for VLM
+        return self.SearchResult(namespace, None, shorter, None, index)
+
+    def _get(self, namespace, tokens):
+        current = self._cache[namespace]
+        for tok in tokens:
+            current = current[tok]
+        return current["cache"]
+
+    def _delete(self, namespace, tokens):
+        path = [self._cache[namespace]]
+        for tok in tokens:
+            path.append(path[-1][tok])
+        del path[-1]["cache"]
+        for i in reversed(range(len(tokens))):
+            d_prev, d, t = path[i], path[i + 1], tokens[i]
+            if len(d) > 0:
+                break
+            del d_prev[t]
+
+    def _extract(self, namespace, tokens):
+        cache_entry = self._get(namespace, tokens)
+        return self.CacheEntry(copy.deepcopy(cache_entry.prompt_cache), 1)
+
+    def fetch_nearest_cache(self, namespace, tokens, *, allow_shorter: bool = False):
+        """
+        VLM-safe cache fetch.
+
+        For Gemma3 VLM, you almost always want exact-only because partial prefix caches
+        require you to prefill the remainder (which we are NOT doing in the caller).
+        """
+        result = self._search(namespace, tokens)
+
+        if result.exact is not None:
+            _dprint("HIT exact", "len(tokens)=", len(tokens))
+            cache_entry = self._extract(result.model, result.exact)
+            return cache_entry.prompt_cache, []
+
+        if allow_shorter and result.shorter is not None:
+            _dprint(
+                "HIT shorter",
+                "short_len=", len(result.shorter),
+                "full_len=", len(tokens),
+                "rest=", len(tokens) - len(result.shorter),
+            )
+            cache_entry = self._extract(result.model, result.shorter)
+            prefix_len = len(result.shorter)
+            return cache_entry.prompt_cache, tokens[prefix_len:]
+
+        _dprint("MISS", "len(tokens)=", len(tokens))
+        return None, tokens
+
+    def insert_cache(self, namespace, tokens, prompt_cache):
+        if namespace not in self._cache:
+            self._cache[namespace] = {}
+
+        current = self._cache[namespace]
+        for tok in tokens:
+            current = current.setdefault(tok, {})
+
+        if "cache" in current:
+            # Make sure to update recentness in LRU when cache is reused
+            try:
+                self._lru.remove((namespace, tokens))
+            except ValueError:
+                pass
+            self._lru.append((namespace, tokens))
+            _dprint("INSERT bump", "len(tokens)=", len(tokens), "count=", current["cache"].count)
+        else:
+            current["cache"] = self.CacheEntry(prompt_cache, 1)
+            self._lru.append((namespace, tokens))
+            _dprint("INSERT new", "len(tokens)=", len(tokens))
+
+        # Evict LRU
+        if len(self._lru) > self.max_size:
+            old_ns, old_tokens = self._lru.popleft()
+            _dprint("EVICT", "len(tokens)=", len(old_tokens))
+            self._delete(old_ns, old_tokens)
+
+        _dprint("LRU size", len(self._lru), "/", self.max_size)
+
+PROMPT_CACHE = LRUPromptCache(max_size=int(os.getenv("PROMPT_CACHE_SIZE", "32")))
+
+def _sig(items: list[str]) -> str:
+    h = hashlib.sha1()
+    for x in items:
+        h.update((x or "").encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
 
 MAX_IMAGES = 10  # Maximum number of images to process at once
 
@@ -124,6 +270,152 @@ def unload_model_sync():
     return True
 
 
+def cached_stream_generate_vlm(
+    *,
+    model,
+    processor,
+    formatted_prompt: str,
+    images: list[str] | None,
+    audio: list[str] | None,
+    model_cache_key: tuple,  # (model_path, adapter_path)
+    temperature: float,
+    max_tokens: int,
+    top_p: float,
+    resize_shape=None,
+    max_kv_size=None,
+    kv_bits=None,
+    kv_group_size=64,
+    quantized_kv_start=0,
+    prefill_step_size=None,
+):
+    image_token_index = getattr(model.config, "image_token_index", None)
+
+    add_special_tokens = (
+        not hasattr(processor, "chat_template")
+        if model.config.model_type in ["gemma3", "gemma3n"]
+        else True
+    )
+
+    # Build full multimodal inputs ONCE
+    inputs = prepare_inputs(
+        processor,
+        images=images,
+        audio=audio,
+        prompts=formatted_prompt,
+        image_token_index=image_token_index,
+        resize_shape=resize_shape,
+        add_special_tokens=add_special_tokens,
+    )
+
+    input_ids = inputs["input_ids"]  # [1, seq]
+    pixel_values = inputs.get("pixel_values", None)
+    mask = inputs.get("attention_mask", None)
+    _dprint("PREP seq_len", int(input_ids.shape[1]))
+    _dprint("PREP has pixel_values?", pixel_values is not None)
+    _dprint("PREP mask shape", None if mask is None else tuple(mask.shape))
+
+    data_kwargs = {
+        k: v
+        for k, v in inputs.items()
+        if k not in ["input_ids", "pixel_values", "attention_mask"]
+    }
+
+    # Namespace includes multimodal identity so we never reuse across different images/audio
+    namespace = (model_cache_key, _sig(images or []), _sig(audio or []))
+
+    # We key the cache on the FULL prompt tokens, but the stored cache state is "prefill up to seq-1"
+    prompt_tokens = input_ids.reshape(-1).tolist()
+
+    # Try to fetch a PREFILL cache for this exact prompt
+    prefill_cache, _ = PROMPT_CACHE.fetch_nearest_cache(namespace, prompt_tokens, allow_shorter=False)
+
+    if prefill_cache is None:
+        # Build the prefill cache (all tokens except last)
+        prefill_cache = vlm_cache.make_prompt_cache(
+            model.language_model,
+            max_kv_size=max_kv_size,
+        )
+
+        # Need embeddings for the full sequence so we can prefill cleanly
+        embedding_output = model.get_input_embeddings(
+            input_ids, pixel_values, mask=mask, **data_kwargs
+        )
+        inputs_embeds = embedding_output.inputs_embeds
+
+        # kwargs for the language model call (cross-attn, etc.)
+        lm_kwargs = {
+            k: v
+            for k, v in embedding_output.to_dict().items()
+            if k != "inputs_embeds" and v is not None
+        }
+
+        seq_len = inputs_embeds.shape[1]
+        if seq_len < 2:
+            # Degenerate prompt; just cache as-is
+            PROMPT_CACHE.insert_cache(namespace, prompt_tokens, prefill_cache)
+        else:
+            # Prefill everything except the last token
+            # (Chunk if you want to control peak memory)
+            step = prefill_step_size or 2048
+            to_prefill = seq_len - 1
+            start = 0
+            while start < to_prefill:
+                n = min(step, to_prefill - start)
+                model.language_model(
+                    input_ids[:, start : start + n],
+                    inputs_embeds=inputs_embeds[:, start : start + n],
+                    cache=prefill_cache,
+                    **lm_kwargs,
+                )
+                # materialize cache state
+                mx.eval([c.state for c in prefill_cache])
+                start += n
+
+            # Store the prefill cache for exact prompt reuse
+            PROMPT_CACHE.insert_cache(namespace, prompt_tokens, prefill_cache)
+
+    # IMPORTANT:
+    # Generation MUTATES cache, so we must use a copy per request.
+    # Your LRUPromptCache already deep-copies on _extract sometimes, but to be safe here:
+    request_cache = copy.deepcopy(prefill_cache)
+
+    # Now always feed ONLY the last token to start decoding
+    last_token_ids = input_ids[:, -1:]  # [1, 1]
+
+    # After multimodal prefill, decoding must be TEXT-ONLY for Gemma3:
+    # - no pixel_values
+    # - no attention mask for the full prompt
+    # - no multimodal data_kwargs
+    gen_kwargs = dict(
+        input_ids=last_token_ids,          # [1, 1]
+        pixel_values=None,                 # IMPORTANT
+        mask=None,                         # IMPORTANT
+        prompt_cache=request_cache,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        top_p=top_p,
+        max_kv_size=max_kv_size,
+        kv_bits=kv_bits,
+        kv_group_size=kv_group_size,
+        quantized_kv_start=quantized_kv_start,
+    )
+
+    if prefill_step_size is not None:
+        gen_kwargs["prefill_step_size"] = prefill_step_size
+    _dprint("GEN input_ids shape", tuple(last_token_ids.shape))
+    _dprint("GEN pixel_values is None?", True)
+    _dprint("GEN mask is None?", True)
+    iterator = stream_generate(
+        model=model,
+        processor=processor,
+        prompt="",     # ignored because input_ids provided
+        image=None,
+        audio=None,
+        **gen_kwargs,
+    )
+
+    for chunk in iterator:
+        yield chunk
 # OpenAI API Models
 
 # Models for /responses endpoint
@@ -480,57 +772,8 @@ async def responses_endpoint(request: Request):
     """
     OpenAI-compatible endpoint for generating text based on a prompt and optional images.
 
-    using client.responses.create method.
-
-    example:
-
-    from openai import OpenAI
-
-    API_URL = "http://0.0.0.0:8000"
-    API_KEY = 'any'
-
-    def run_openai(prompt, img_url,system, stream=False, max_output_tokens=512, model="mlx-community/Qwen2.5-VL-3B-Instruct-8bit"):
-        ''' Calls the OpenAI API
-        '''
-
-        client = OpenAI(base_url=f"{API_URL}", api_key=API_KEY)
-
-        try :
-            response = client.responses.create(
-                model=model,
-                input=[
-                    {"role":"system",
-                    "content": f"{system}"
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": prompt},
-                            {"type": "input_image", "image_url": f"{img_url}"},
-                        ],
-                    }
-                ],
-                max_output_tokens=max_output_tokens,
-                stream=stream
-            )
-            if not stream:
-                print(response.output[0].content[0].text)
-                print(response.usage)
-            else:
-                for event in response:
-                    # Process different event types if needed
-                    if hasattr(event, 'delta') and event.delta:
-                        print(event.delta, end="", flush=True)
-                    elif event.type == 'response.completed':
-                        print("\n--- Usage ---")
-                        print(event.response.usage)
-
-        except Exception as e:
-            # building a response object to match the one returned when request is successful so that it can be processed in the same way
-            return {"model - error":str(e),"content":{}, "model":model}
-
+    Uses KV/prompt caching via cached_stream_generate_vlm(...) to speed up repeat prompts.
     """
-
     body = await request.json()
     openai_request = OpenAIRequest(**body)
 
@@ -543,88 +786,76 @@ async def responses_endpoint(request: Request):
         chat_messages = []
         images = []
         instructions = None
+
         if openai_request.input:
             if isinstance(openai_request.input, str):
-                # If input is a string, treat it as a single text message
                 chat_messages.append({"role": "user", "content": openai_request.input})
-            elif isinstance(openai_request.input, list):
-                # If input is a list, treat it as a series of chat messages
-                for message in openai_request.input:
-                    if isinstance(message, ChatMessage):
-                        if isinstance(message.content, str):
-                            chat_messages.append(
-                                {"role": message.role, "content": message.content}
-                            )
-                            if message.role == "system":
-                                instructions = message.content
-                        elif isinstance(message.content, list):
-                            # Handle list of content items
-                            chat_content = []
-                            for item in message.content:
-                                if isinstance(item, dict):
-                                    if item["type"] == "input_text":
-                                        chat_content.append({"type": "text", "text": item["text"]})
-                                        if message.role == "system":
-                                            instructions = item["text"]
-                                    # examples for multiple images (https://platform.openai.com/docs/guides/images?api-mode=responses)
-                                    elif item["type"] == "input_image":
-                                        chat_content.append({"type": "image", "image_url": item["image_url"]})
-                                        images.append(item["image_url"])
-                                    else:
-                                        print(
-                                            f"invalid input item type: {item['type']}"
-                                        )
-                                        raise HTTPException(
-                                            status_code=400,
-                                            detail="Invalid input item type.",
-                                        )
-                                else:
-                                    print(
-                                        f"Invalid message content item format: {item}"
-                                    )
-                                    raise HTTPException(
-                                        status_code=400,
-                                        detail="Missing type in input item.",
-                                    )
-                            chat_messages.append({
-                                                "role": message.role,
-                                                "content": chat_content,
-                                            }
-                                        )
-                            print("Playing by nair rules...")
-                        else:
-                            print("Invalid message content format.")
-                            raise HTTPException(
-                                status_code=400, detail="Invalid input format."
-                            )
-                    else:
-                        print("not a ChatMessage")
-                        raise HTTPException(
-                            status_code=400, detail="Invalid input format."
-                        )
-            else:
-                print("neither string not list")
-                raise HTTPException(status_code=400, detail="Invalid input format.")
 
+            elif isinstance(openai_request.input, list):
+                for message in openai_request.input:
+                    if not isinstance(message, ChatMessage):
+                        raise HTTPException(status_code=400, detail="Invalid input format.")
+
+                    if isinstance(message.content, str):
+                        chat_messages.append({"role": message.role, "content": message.content})
+                        if message.role == "system":
+                            instructions = message.content
+
+                    elif isinstance(message.content, list):
+                        chat_content = []
+                        for item in message.content:
+                            if not isinstance(item, dict) or "type" not in item:
+                                raise HTTPException(status_code=400, detail="Missing type in input item.")
+
+                            if item["type"] == "input_text":
+                                chat_content.append({"type": "text", "text": item["text"]})
+                                if message.role == "system":
+                                    instructions = item["text"]
+
+                            elif item["type"] == "input_image":
+                                chat_content.append({"type": "image", "image_url": item["image_url"]})
+                                images.append(item["image_url"])
+
+                            else:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"Invalid input item type: {item['type']}",
+                                )
+
+                        chat_messages.append({"role": message.role, "content": chat_content})
+
+                    else:
+                        raise HTTPException(status_code=400, detail="Invalid message content format.")
+
+            else:
+                raise HTTPException(status_code=400, detail="Invalid input format.")
         else:
-            print("no input")
             raise HTTPException(status_code=400, detail="Missing input.")
 
         formatted_prompt = apply_chat_template(
             processor, config, chat_messages, num_images=len(images)
         )
-        print("Len Images attached : ", len(images))
 
         generated_at = datetime.now().timestamp()
         response_id = f"resp_{uuid.uuid4().hex}"
         message_id = f"msg_{uuid.uuid4().hex}"
 
+        # KV cache config from env (same as your current code)
+        kv_config = {
+            "max_kv_size": os.getenv("MLX_MAX_KV_SIZE"),
+            "kv_bits": os.getenv("MLX_KV_BITS"),
+            "kv_group_size": int(os.getenv("MLX_KV_GROUP_SIZE", 64)),
+            "quantized_kv_start": int(os.getenv("MLX_QUANTIZED_KV_START", 0)),
+        }
+        max_kv_size = int(kv_config["max_kv_size"]) if kv_config["max_kv_size"] else None
+        kv_bits = int(kv_config["kv_bits"]) if kv_config["kv_bits"] else None
+
+        # Namespace key comes from your model_cache
+        model_cache_key = model_cache.get("cache_key", (openai_request.model, None))
+
         if openai_request.stream:
-            # Streaming response
             async def stream_generator():
-                token_iterator = None
                 try:
-                    # Create base response object (to match the openai pipeline)
                     base_response = OpenAIResponse(
                         id=response_id,
                         object="response",
@@ -637,20 +868,22 @@ async def responses_endpoint(request: Request):
                         output_text="",
                         temperature=openai_request.temperature,
                         top_p=openai_request.top_p,
-                        usage={
-                            "input_tokens": 0,  # get prompt tokens
-                            "output_tokens": 0,
-                            "total_tokens": 0,
-                        },
+                        usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
                     )
 
-                    # Send response.created event  (to match the openai pipeline)
-                    yield f"event: response.created\ndata: {ResponseCreatedEvent(type='response.created', response=base_response).model_dump_json()}\n\n"
+                    # response.created
+                    yield (
+                        "event: response.created\n"
+                        f"data: {ResponseCreatedEvent(type='response.created', response=base_response).model_dump_json()}\n\n"
+                    )
 
-                    # Send response.in_progress event  (to match the openai pipeline)
-                    yield f"event: response.in_progress\ndata: {ResponseInProgressEvent(type='response.in_progress', response=base_response).model_dump_json()}\n\n"
+                    # response.in_progress
+                    yield (
+                        "event: response.in_progress\n"
+                        f"data: {ResponseInProgressEvent(type='response.in_progress', response=base_response).model_dump_json()}\n\n"
+                    )
 
-                    # Send response.output_item.added event  (to match the openai pipeline)
+                    # output_item.added
                     message_item = MessageItem(
                         id=message_id,
                         type="message",
@@ -658,53 +891,73 @@ async def responses_endpoint(request: Request):
                         role="assistant",
                         content=[],
                     )
-                    yield f"event: response.output_item.added\ndata: {ResponseOutputItemAddedEvent(type='response.output_item.added', output_index=0, item=message_item).model_dump_json()}\n\n"
-
-                    # Send response.content_part.added event
-                    content_part = ContentPartOutputText(
-                        type="output_text", text="", annotations=[]
+                    yield (
+                        "event: response.output_item.added\n"
+                        f"data: {ResponseOutputItemAddedEvent(type='response.output_item.added', output_index=0, item=message_item).model_dump_json()}\n\n"
                     )
-                    yield f"event: response.content_part.added\ndata: {ResponseContentPartAddedEvent(type='response.content_part.added', item_id=message_id, output_index=0, content_index=0, part=content_part).model_dump_json()}\n\n"
 
-                    # Stream text deltas
-                    token_iterator = stream_generate(
+                    # content_part.added
+                    content_part = ContentPartOutputText(type="output_text", text="", annotations=[])
+                    yield (
+                        "event: response.content_part.added\n"
+                        f"data: {ResponseContentPartAddedEvent(type='response.content_part.added', item_id=message_id, output_index=0, content_index=0, part=content_part).model_dump_json()}\n\n"
+                    )
+
+                    # --- Cached generation iterator ---
+                    token_iterator = cached_stream_generate_vlm(
                         model=model,
                         processor=processor,
-                        prompt=formatted_prompt,
-                        image=images,
+                        formatted_prompt=formatted_prompt,
+                        images=images,
+                        audio=None,
+                        model_cache_key=model_cache_key,
                         temperature=openai_request.temperature,
                         max_tokens=openai_request.max_output_tokens,
                         top_p=openai_request.top_p,
-                        **kwargs,
+                        resize_shape=kwargs.get("resize_shape"),
+                        max_kv_size=max_kv_size,
+                        kv_bits=kv_bits,
+                        kv_group_size=kv_config["kv_group_size"],
+                        quantized_kv_start=kv_config["quantized_kv_start"],
+                        prefill_step_size=kwargs.get("prefill_step_size"),
                     )
 
                     full_text = ""
+                    usage_stats = {"input_tokens": 0, "output_tokens": 0}
+
                     for chunk in token_iterator:
                         if chunk is None or not hasattr(chunk, "text"):
                             continue
 
-                        delta = chunk.text
-                        full_text += delta
+                        delta = chunk.text or ""
+                        if delta:
+                            full_text += delta
 
-                        usage_stats = {
-                            "input_tokens": chunk.prompt_tokens,
-                            "output_tokens": chunk.generation_tokens,
-                        }
+                            usage_stats = {
+                                "input_tokens": int(chunk.prompt_tokens or 0),
+                                "output_tokens": int(chunk.generation_tokens or 0),
+                            }
 
-                        # Send response.output_text.delta event
-                        yield f"event: response.output_text.delta\ndata: {ResponseOutputTextDeltaEvent(type='response.output_text.delta', item_id=message_id, output_index=0, content_index=0, delta=delta).model_dump_json()}\n\n"
-                        await asyncio.sleep(0.01)
+                            yield (
+                                "event: response.output_text.delta\n"
+                                f"data: {ResponseOutputTextDeltaEvent(type='response.output_text.delta', item_id=message_id, output_index=0, content_index=0, delta=delta).model_dump_json()}\n\n"
+                            )
+                            await asyncio.sleep(0.01)
 
-                    # Send response.output_text.done event (to match the openai pipeline)
-                    yield f"event: response.output_text.done\ndata: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=message_id, output_index=0, content_index=0, text=full_text).model_dump_json()}\n\n"
-
-                    # Send response.content_part.done event (to match the openai pipeline)
-                    final_content_part = ContentPartOutputText(
-                        type="output_text", text=full_text, annotations=[]
+                    # output_text.done
+                    yield (
+                        "event: response.output_text.done\n"
+                        f"data: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=message_id, output_index=0, content_index=0, text=full_text).model_dump_json()}\n\n"
                     )
-                    yield f"event: response.content_part.done\ndata: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=message_id, output_index=0, content_index=0, part=final_content_part).model_dump_json()}\n\n"
 
-                    # Send response.output_item.done event (to match the openai pipeline)
+                    # content_part.done
+                    final_content_part = ContentPartOutputText(type="output_text", text=full_text, annotations=[])
+                    yield (
+                        "event: response.content_part.done\n"
+                        f"data: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=message_id, output_index=0, content_index=0, part=final_content_part).model_dump_json()}\n\n"
+                    )
+
+                    # output_item.done
                     final_message_item = MessageItem(
                         id=message_id,
                         type="message",
@@ -712,9 +965,12 @@ async def responses_endpoint(request: Request):
                         role="assistant",
                         content=[final_content_part],
                     )
-                    yield f"event: response.output_item.done\ndata: {ResponseOutputItemDoneEvent(type='response.output_item.done', output_index=0, item=final_message_item).model_dump_json()}\n\n"
+                    yield (
+                        "event: response.output_item.done\n"
+                        f"data: {ResponseOutputItemDoneEvent(type='response.output_item.done', output_index=0, item=final_message_item).model_dump_json()}\n\n"
+                    )
 
-                    # Send response.completed event (to match the openai pipeline)
+                    # response.completed
                     completed_response = base_response.model_copy(
                         update={
                             "status": "completed",
@@ -722,12 +978,14 @@ async def responses_endpoint(request: Request):
                             "usage": {
                                 "input_tokens": usage_stats["input_tokens"],
                                 "output_tokens": usage_stats["output_tokens"],
-                                "total_tokens": usage_stats["input_tokens"]
-                                + usage_stats["output_tokens"],
+                                "total_tokens": usage_stats["input_tokens"] + usage_stats["output_tokens"],
                             },
                         }
                     )
-                    yield f"event: response.completed\ndata: {ResponseCompletedEvent(type='response.completed', response=completed_response).model_dump_json()}\n\n"
+                    yield (
+                        "event: response.completed\n"
+                        f"data: {ResponseCompletedEvent(type='response.completed', response=completed_response).model_dump_json()}\n\n"
+                    )
 
                 except Exception as e:
                     print(f"Error during stream generation: {e}")
@@ -736,51 +994,48 @@ async def responses_endpoint(request: Request):
                     yield f"data: {error_data}\n\n"
 
                 finally:
-                    mx.clear_cache()
-                    gc.collect()
-                    print("Stream finished, cleared cache.")
+                    # IMPORTANT: don't aggressively gc/clear on every request if you want best caching speed.
+                    # mx.clear_cache()
+                    # gc.collect()
+                    pass
 
             return StreamingResponse(stream_generator(), media_type="text/event-stream")
 
         else:
-            # Non-streaming response
+            # Non-streaming response: run cached stream and aggregate
             try:
-                # Use generate from generate.py
-                # 1. Retrieve and cast the values (at the top of your function or route)
-                kv_config = {
-                    "max_kv_size": os.getenv("MLX_MAX_KV_SIZE"),
-                    "kv_bits": os.getenv("MLX_KV_BITS"),
-                    "kv_group_size": int(os.getenv("MLX_KV_GROUP_SIZE", 64)),
-                    "quantized_kv_start": int(os.getenv("MLX_QUANTIZED_KV_START", 0)),
-                }
+                full_text = ""
+                last_chunk = None
 
-                print(kv_config)
-
-                # 2. Handle the optional None types
-                max_kv_size = int(kv_config["max_kv_size"]) if kv_config["max_kv_size"] else None
-                kv_bits = int(kv_config["kv_bits"]) if kv_config["kv_bits"] else None
-
-                # 3. Use them in your generate call
-                result = generate(
+                for chunk in cached_stream_generate_vlm(
                     model=model,
                     processor=processor,
-                    prompt=formatted_prompt,
-                    image=images,
+                    formatted_prompt=formatted_prompt,
+                    images=images,
+                    audio=None,
+                    model_cache_key=model_cache_key,
                     temperature=openai_request.temperature,
                     max_tokens=openai_request.max_output_tokens,
                     top_p=openai_request.top_p,
-                    verbose=False,
-                    prompt_cache=None,
-                    # max_kv_size=max_kv_size,              # Updated
-                    # kv_bits=kv_bits,                      # Updated
-                    # kv_group_size=kv_config["kv_group_size"],        # Updated
-                    # quantized_kv_start=kv_config["quantized_kv_start"], # Updated
-                    **kwargs,
-                )
-                # Clean up resources
-                mx.clear_cache()
-                gc.collect()
-                print("Generation finished, cleared cache.")
+                    resize_shape=kwargs.get("resize_shape"),
+                    max_kv_size=max_kv_size,
+                    kv_bits=kv_bits,
+                    kv_group_size=kv_config["kv_group_size"],
+                    quantized_kv_start=kv_config["quantized_kv_start"],
+                    prefill_step_size=kwargs.get("prefill_step_size"),
+                ):
+                    if chunk is None or not hasattr(chunk, "text"):
+                        continue
+                    full_text += (chunk.text or "")
+                    last_chunk = chunk
+
+                if last_chunk is None:
+                    # Very unlikely, but keep it safe
+                    prompt_tokens = 0
+                    gen_tokens = 0
+                else:
+                    prompt_tokens = int(last_chunk.prompt_tokens or 0)
+                    gen_tokens = int(last_chunk.generation_tokens or 0)
 
                 response = OpenAIResponse(
                     id=response_id,
@@ -793,21 +1048,16 @@ async def responses_endpoint(request: Request):
                     output=[
                         {
                             "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": result.text,
-                                }
-                            ],
+                            "content": [{"type": "output_text", "text": full_text}],
                         }
                     ],
-                    output_text=result.text,
+                    output_text=full_text,
                     temperature=openai_request.temperature,
                     top_p=openai_request.top_p,
                     usage={
-                        "input_tokens": result.prompt_tokens,
-                        "output_tokens": result.generation_tokens,
-                        "total_tokens": result.total_tokens,
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": gen_tokens,
+                        "total_tokens": prompt_tokens + gen_tokens,
                     },
                 )
                 return response
@@ -815,22 +1065,14 @@ async def responses_endpoint(request: Request):
             except Exception as e:
                 print(f"Error during generation: {e}")
                 traceback.print_exc()
-                mx.clear_cache()
-                gc.collect()
                 raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:
-        # Re-raise HTTP exceptions (like model loading failure)
         raise http_exc
     except Exception as e:
-        # Catch unexpected errors
         print(f"Unexpected error in /responses endpoint: {e}")
         traceback.print_exc()
-        mx.clear_cache()
-        gc.collect()
-        raise HTTPException(
-            status_code=500, detail=f"An unexpected error occurred: {e}"
-        )
+        raise HTTPException(status_code=500, detail=f"An unexpected error occurred: {e}")
 
 
 @app.post(

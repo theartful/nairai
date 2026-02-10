@@ -17,6 +17,7 @@ services:
     args:
       host: "0.0.0.0"
       port: 8080
+      max_kv_size: 102400
 
   # SAM3 segmentation service (no dependencies on other nairAI services).
   - name: sam_service
