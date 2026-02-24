@@ -2,22 +2,23 @@
 # main.py loads this file, starts services in dependency order, and verifies /health until all are up.
 
 services:
-  # Mock LLM (no dependencies). Use when real VLM is not deployed.
-  # - name: mock_llm
-  #   module: nairAI.mock.mock_llm_service
-  #   dependencies: []
-  #   args:
-  #     host: "0.0.0.0"
-  #     port: 8001
-
   # MedGemma VLM server (no dependencies on other nairAI services).
-  - name: medgemma_vlm
-    module: nairAI.services.medgemma_vlm
+  - name: medgemma_mlx
+    module: nairAI.services.medgemma_mlx
     dependencies: []
     args:
       host: "0.0.0.0"
       port: 8080
       max_kv_size: 102400
+
+  # If you're on linux, use medgemma_vlm instead of medgemma_mlx
+  # - name: medgemma_vlm
+  #   module: nairAI.services.medgemma_vlm
+  #   dependencies: []
+  #   args:
+  #     host: "0.0.0.0"
+  #     port: 8080
+  #     max_kv_size: 102400
 
   # SAM3 segmentation service (no dependencies on other nairAI services).
   - name: sam_service
@@ -28,21 +29,19 @@ services:
       port: 8081
       model_name: "facebook/sam3"
 
-  # Analysis service: DICOMweb STOW-RS + NIfTI + LLM. Depends on LLM (mock or VLM).
+  # Analysis service: DICOMweb STOW-RS + NIfTI + LLM. Depends on LLM.
   - name: analysis_service
     module: nairAI.services.analysis_service
-    dependencies: [medgemma_vlm, sam_service]
+    dependencies: [medgemma_mlx, sam_service]
     args:
       host: "0.0.0.0"
       port: 8000
-      # llm_url: "http://127.0.0.1:8001"
-    # To use real VLM instead of mock, set dependencies: [medgemma_vlm] and:
       llm_url: "http://127.0.0.1:8080"
       sam_url: "http://127.0.0.1:8081"
   
   - name: slice_analysis_service
     module: nairAI.services.slice_analysis_service
-    dependencies: [medgemma_vlm, sam_service]
+    dependencies: [medgemma_mlx, sam_service]
     args:
       host: "0.0.0.0"
       port: 8001
